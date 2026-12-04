@@ -553,7 +553,11 @@ async function pullAll(){
     if(!all.length){pushAll()}
     else{
       const old=S;S=fresh();
-      for(const d of all)if(!isDirty(d.id))applyDoc(d.id,d.data);
+      for(const d of all){
+        if(!isDirty(d.id)){applyDoc(d.id,d.data);continue}
+        const bag=BAGS[d.id.slice(0,2)],k=d.id.slice(2);   // busy here (recording, sending, processing): keep the local copy
+        if(bag&&old[bag]&&old[bag][k])S[bag][k]=old[bag][k];else applyDoc(d.id,d.data);
+      }
       for(const id of [...pend.keys(),...busy]){
         if(id==='s'){S.settings=old.settings;S.agendas=old.agendas;continue}
         const bag=BAGS[id.slice(0,2)],k=id.slice(2);
@@ -1857,6 +1861,7 @@ async function deleteAudio(id){
   const m=S.meetings[id];if(!m)return;const paths=(m.parts||[]).filter(Boolean).map(p=>p.path);
   if(paths.length){try{const r=await SB.storage.from('anexos').remove(paths);if(r&&r.error)return}catch(e){return}}
   m.audioDeleted=true;saveMeet(id,m);
+  try{for(const {k,v} of await idbAll())if(v&&v.mid===id)idbDel(k)}catch(e){}   // the copy kept on this device goes too
 }
 Object.assign(ACT,{
   recKind(b){if(b.dataset.v==='atend')openAtendForm();else openMeetForm()},
