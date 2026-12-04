@@ -576,7 +576,7 @@ function startUser(user){
   if(UID===user.id)return;
   UID=user.id;UI.email=user.email;LS='folha-semanal-'+UID;
   S=fresh();loadLocal();loadPend();ensureAgenda();if(UI.auth!=='reset')hideAuth();render();checkReminders();
-  pullAll().then(()=>{flush();recoverInterrupted()});subscribe();
+  pullAll().then(()=>{flush();if(backendOn)recoverInterrupted()});subscribe();
 }
 function stopUser(){
   try{localStorage.removeItem(LS);localStorage.removeItem(PK())}catch(e){}
@@ -1363,15 +1363,25 @@ function cutPart(final){
   }
   MR.buf=[];MR.partSamples=0;MR.snapSamples=0;MR.enc=new lamejs.Mp3Encoder(1,SR,32);
 }
+let UPERR='';
 async function pumpUploads(){
   if(upBusy)return;upBusy=true;
   while(UPQ.length){
     const u=UPQ[0],m=S.meetings[u.mid];if(!m){UPQ.shift();continue}
     u.busy=true;
     const path=`${UID}/reunioes/${u.mid}/parte-${pad(u.idx+1)}.mp3`;
-    const r=await SB.storage.from('anexos').upload(path,u.blob,{contentType:'audio/mpeg',upsert:true});
-    if(r.error){console.warn('upload',r.error);u.busy=false;await new Promise(x=>setTimeout(x,5000));continue}
-    UPQ.shift();
+    let r=await SB.storage.from('anexos').upload(path,u.blob,{contentType:'audio/mpeg',upsert:true});
+    if(r.error&&/row-level|security|exists|duplicate/i.test(r.error.message||'')){
+      // replacing a file that is already there: remove the older copy, then send the new one
+      await SB.storage.from('anexos').remove([path]);
+      r=await SB.storage.from('anexos').upload(path,u.blob,{contentType:'audio/mpeg'});
+    }
+    if(r.error){
+      console.warn('upload',r.error);u.busy=false;u.tries=(u.tries||0)+1;UPERR=r.error.message||'erro';updRecView();
+      if(!u.final&&UPQ.some(x=>x!==u&&x.mid===u.mid&&x.idx===u.idx)){UPQ.shift();continue}
+      if(UPQ.length>1)UPQ.push(UPQ.shift());
+      await new Promise(x=>setTimeout(x,Math.min(30000,5000*u.tries)));continue}
+    UPERR='';UPQ.shift();
     const mm=S.meetings[u.mid];if(mm){mm.parts=mm.parts||[];const prev=mm.parts[u.idx];if(!prev||(prev.sec||0)<=Math.round(u.sec))mm.parts[u.idx]={path,sec:Math.round(u.sec)};saveMeet(u.mid,mm)}
     if(u.final&&!UPQ.some(x=>x.mid===u.mid&&x.idx===u.idx))idbDel(u.key||partKey(u.mid,u.idx));
     updRecView();
@@ -1432,7 +1442,8 @@ function updRecView(){
   if(t)t.textContent=fmtClock(recElapsed());
   if(l)l.style.width=(MR.interrupted?0:Math.min(100,Math.round(MR.level*160)))+'%';
   if(st&&!/Religando|Finalizando/.test(st.textContent)){const sv=savedSec(m),p=pendingUploads(MR.id);
-    st.textContent=MR.paused?'Pausado':(sv?`${fmtClock(sv)} salvos na nuvem`:'Salvando na nuvem a cada minuto')+(p?' · enviando…':'')}
+    st.textContent=MR.paused?'Pausado':(UPERR&&p?`Sem envio para a nuvem agora. O áudio (${fmtClock(recElapsed())}) está guardado neste aparelho e será enviado depois.`
+      :(sv?`${fmtClock(sv)} salvos na nuvem`:'Salvando na nuvem a cada minuto')+(p?' · enviando…':''))}
 }
 function detachCapture(){
   if(!MR)return;const s=MR.seg;MR.seg=null;
@@ -1465,7 +1476,7 @@ async function recoverInterrupted(){
   if(!UID)return;
   for(const {k,v} of await idbAll()){
     if(!v||v.uid!==UID||(MR&&MR.id===v.mid))continue;
-    if(!S.meetings[v.mid]){idbDel(k);continue}
+    if(!S.meetings[v.mid]){if(Date.now()-(v.at||0)>30*864e5)idbDel(k);continue}   // keep the backup until the meeting is known
     queueUpload({mid:v.mid,idx:v.idx,blob:v.blob,sec:v.sec,final:true,key:k});
   }
   for(const [id,m] of Object.entries(S.meetings)){
